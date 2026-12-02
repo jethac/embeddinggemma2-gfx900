@@ -7,7 +7,7 @@
 | Component | Spec / Provenance |
 |---|---|
 | Host | Intel Xeon W-2135 (6C/12T @ 3.70 GHz), 128 GiB RAM, Ubuntu 22.04 |
-| GPU | AMD Vega 10 (`gfx900`, PCI `1002:6868`, Radeon Pro WX 8200 / Stadia V320), 56 CUs, wave64, 64 KiB LDS, 8,159 MiB free HBM2, 170 W TDP cap |
+| GPU | AMD Vega 10 (`gfx900`, **56-CU Vega 56-class** — Google Stadia V320, enumerates as Radeon Pro WX 8200, PCI `1002:6868`, VBIOS `113-D0511100-109`), 56 CUs / 224 SIMDs, wave64, 64 KiB LDS, 8 GiB HBM2, **hard-capped at 170 W TDP in VBIOS** (`power1_cap = power1_cap_max = 170 W`, vs 210–230 W on desktop Vega 56 / WX 8200) for datacenter longevity and thermal stability |
 | Measured physical roof | `v_fma_f32`: **8.62 TFLOP/s** · `v_pk_fma_f16`: **18.00 TFLOP/s (2.09×)** · HBM2 read: **417.4 GB/s** · Empty HSA dispatch: **8.1 µs** |
 | Vulkan stack | Mesa 23.2.1 RADV (`shaderFloat16=true`, `storageBuffer16BitAccess=true`, `subgroupSize=64`), custom `mesa-radv` (`49a47f1` + `ACO_MADMIX_FORCE=1` patch in `aco_optimizer.cpp`), `Vulkan-Headers 1.4.357`, `shaderc` `glslc` |
 | Server & weights | `embeddinggemma2.c` (`47eb4e3`, pinned `llama.cpp` `de7fa0a3c`), `embeddinggemma-2-Q8_0.gguf` (296 MiB) + `mmproj-embeddinggemma-2-Q8_0.gguf` (530 MiB) = **826 MiB total** |

@@ -1,6 +1,6 @@
 # EmbeddingGemma 2 on AMD Vega 10 (`gfx900`) — Packed FP16 (`v_pk_fma_f16`) Vulkan & Bare-Metal HSA
 
-Custom **`ggml-vulkan` GLSL compute shaders**, **Mesa RADV ACO patch**, and **bare-metal HSA + LLVM 22 packed-FP16 GEMM kernels** unlocking AMD Vega 10 (`gfx900` — Radeon Pro WX 8200 / Stadia V320, 8 GiB HBM2) for multimodal **EmbeddingGemma 2** (`embeddinggemma2.c`: 271M text backbone + 170M SigLIP vision + 300M Conformer audio, unified 768-dim MRL).
+Custom **`ggml-vulkan` GLSL compute shaders**, **Mesa RADV ACO patch**, and **bare-metal HSA + LLVM 22 packed-FP16 GEMM kernels** unlocking **AMD Vega 10 (`gfx900`)** — specifically benchmarked on a **56-CU Vega 56-class Stadia V320 / Radeon Pro WX 8200** (`1002:6868`, 8 GiB HBM2, firmware-capped at **170 W** for datacenter longevity and thermal stability) — for multimodal **EmbeddingGemma 2** (`embeddinggemma2.c`: 271M text backbone + 170M SigLIP vision + 300M Conformer audio, unified 768-dim MRL).
 
 > **Headline results (verified `cosine = 0.99963–0.999885` vs CPU across all 5 modalities & 128/256/512/768 MRL prefixes):**
 > - **Image embedding (`image_256` e2e):** `3,533.6 ms` (Xeon CPU) → `432.6 ms` (stock Vulkan) → **`222.4 ms`** (**`15.9×` CPU / `1.95×` stock Vulkan**; Vision GPU **`357 → 143.0 ms` = `2.50×`**)
@@ -8,7 +8,23 @@ Custom **`ggml-vulkan` GLSL compute shaders**, **Mesa RADV ACO patch**, and **ba
 > - **Batched short queries (`text_short` b=16 e2e):** `362.8 ms` (44.1/s CPU) → `53.4 ms` (stock Vulkan) → **`34.5 ms`** (**`463.6 emb/s`, `10.5×` CPU / `1.55×` stock Vulkan**)
 > - **Vision `FLASH_ATTN_EXT`:** `178.8 ms (1.46 TFLOP/s)` → **`48.4 ms (5.4–5.6 TFLOP/s, 3.7×)`**
 > - **Vision `MUL_MAT q8_0` (Vulkan zero-copy, incl. fused clamps):** `6.65 TFLOP/s` → **`11.35 TFLOP/s`**
-> - **Bare-metal HSA GEMM ceiling (`libhsa-runtime64` + LLVM 22, zero ROCm):** **`14.75 TFLOP/s` peak / `13.91 TFLOP/s` sustained** (**77–82% of the V320's 170 W-throttled `18.00 TFLOP/s` physical roof!**) and **`12.43 TFLOP/s`** directly on unmodified GGUF `Q8_0` weights.
+> - **Bare-metal HSA GEMM ceiling (`libhsa-runtime64` + LLVM 22, zero ROCm):** **`14.75 TFLOP/s` peak / `13.91 TFLOP/s` sustained** (**77–82% of the card's 170 W-throttled `18.00 TFLOP/s` physical roof!**) and **`12.43 TFLOP/s`** directly on unmodified GGUF `Q8_0` weights.
+
+---
+
+## Target Hardware
+
+The test GPU is a **Google Stadia GPU (AMD V320)** — a datacenter **Vega 56-class** Vega 10 (`gfx900`) board that enumerates on Linux as **AMD Radeon Pro WX 8200** (`1002:6868`, subsystem `1002:0a0c`, VBIOS `113-D0511100-109`):
+
+| Property | Spec |
+|---|---|
+| Architecture / ISA | AMD Vega 10 (`gfx900`, GCN 5.0, wave64, 64 KiB LDS/CU) |
+| Compute Units | **56 CUs** (224 SIMDs, 3,584 stream processors — identical CU count to RX Vega 56 / Radeon Pro WX 8200) |
+| Memory | **8 GiB HBM2** (measured sustained read bandwidth: **417.4 GB/s**) |
+| Power Cap | **170 W hard VBIOS cap** (`power1_cap = power1_cap_default = power1_cap_max = 170 W`, vs 210–230 W on desktop Vega 56 / WX 8200) — dialed down for datacenter longevity and thermal stability |
+| Clocks & Measured Roof | DPM ceiling `1,500 MHz` (`21.5 TFLOP/s` nominal FP16); under the 170 W cap, sustained all-CU microbenchmarks settle at **`18.00 TFLOP/s`** (`v_pk_fma_f16`) and **`8.62 TFLOP/s`** (`v_fma_f32`) |
+
+*(All shaders and patches target `gfx900` generally and apply equally to RX Vega 56, RX Vega 64, Vega Frontier Edition, Radeon Pro WX 8200/9100, Instinct MI25, and Stadia V320 — uncapped 64-CU Vega 64 / MI25 cards will scale proportionally higher.)*
 
 ---
 

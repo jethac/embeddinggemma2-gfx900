@@ -2,7 +2,7 @@
 
 Standalone AMD Vega 10 (`gfx900`) `v_pk_fma_f16` GEMM kernels compiled directly from OpenCL C to AMDGPU COv4 code objects using **LLVM 22** and dispatched through **`libhsa-runtime64` (`5.0.0`)** — with **zero ROCm/HIP stack required**.
 
-These kernels were built to establish the true physical GEMM ceiling on a 170 W-capped AMD Radeon Pro WX 8200 / Stadia V320 (`gfx900`, measured `18.00 TFLOP/s` pure `v_pk_fma_f16` roof) across EmbeddingGemma 2's exact matrix shapes, before porting the direct GGUF `Q8_0` algorithm (`H5c`) into `ggml-vulkan`.
+These kernels were built to establish the true physical GEMM ceiling on a **56-CU Vega 56-class** Vega 10 (`gfx900`) GPU — specifically a Google Stadia V320 / Radeon Pro WX 8200 (`1002:6868`, VBIOS `113-D0511100-109`) hard-capped at **170 W** in firmware for datacenter longevity and stability (measured `18.00 TFLOP/s` sustained pure `v_pk_fma_f16` roof) — across EmbeddingGemma 2's exact matrix shapes, before porting the direct GGUF `Q8_0` algorithm (`H5c`) into `ggml-vulkan`.
 
 ## Results (HSA Hardware Timestamps, Median / Peak of 11 Runs)
 
