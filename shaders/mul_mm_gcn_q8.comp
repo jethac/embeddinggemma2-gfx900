@@ -1,0 +1,248 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct block_q8_0_v4 {
+    float16_t d;
+    i16vec4 qs[4];
+};
+
+layout(push_constant) uniform parameter {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t stride_b8; // K / 8 (in uvec4 = 8 float16_t units)
+    uint32_t stride_d2; // dst->nb[1] / 8 (in vec2 units)
+    uint32_t grp_m;     // L2 super-tile group size (8)
+    float out_min;      // fused output clamp min (-FLT_MAX if none)
+    float out_max;      // fused output clamp max (+FLT_MAX if none)
+} p;
+
+layout(binding = 0, scalar) readonly buffer A { block_q8_0_v4 data_a[]; };
+layout(binding = 1) readonly buffer B { uvec4 data_b[]; };
+layout(binding = 2) writeonly buffer D { vec2 data_d[]; };
+
+// 128x128x32 Double-buffered XOR-swizzled LDS (32 KiB total = 2 WGs/CU on gfx900)
+shared uvec4 lds_a[2][32][16];
+shared uvec4 lds_b[2][32][16];
+
+#define PK_FMA_4x2(c_lo, c_hi, a0, a1, a2, a3, bv) do { \
+    f16vec2 _blo = f16vec2((bv).x); \
+    f16vec2 _bhi = f16vec2((bv).y); \
+    c_lo##_0 = fma(a0, _blo, c_lo##_0); \
+    c_lo##_1 = fma(a1, _blo, c_lo##_1); \
+    c_lo##_2 = fma(a2, _blo, c_lo##_2); \
+    c_lo##_3 = fma(a3, _blo, c_lo##_3); \
+    c_hi##_0 = fma(a0, _bhi, c_hi##_0); \
+    c_hi##_1 = fma(a1, _bhi, c_hi##_1); \
+    c_hi##_2 = fma(a2, _bhi, c_hi##_2); \
+    c_hi##_3 = fma(a3, _bhi, c_hi##_3); \
+} while (false)
+
+#define STEP_FMA(au, bu) do { \
+    f16vec2 a0 = unpackFloat2x16((au).x); \
+    f16vec2 a1 = unpackFloat2x16((au).y); \
+    f16vec2 a2 = unpackFloat2x16((au).z); \
+    f16vec2 a3 = unpackFloat2x16((au).w); \
+    PK_FMA_4x2(c0, c1, a0, a1, a2, a3, unpackFloat2x16((bu).x)); \
+    PK_FMA_4x2(c2, c3, a0, a1, a2, a3, unpackFloat2x16((bu).y)); \
+    PK_FMA_4x2(c4, c5, a0, a1, a2, a3, unpackFloat2x16((bu).z)); \
+    PK_FMA_4x2(c6, c7, a0, a1, a2, a3, unpackFloat2x16((bu).w)); \
+} while (false)
+
+uint dequant_pair_u32(int qe, int qo, f16vec2 d2) {
+    return packFloat2x16(f16vec2(float16_t(qe), float16_t(qo)) * d2);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    // 2D L2-friendly super-tile workgroup swizzling
+    const uint nwg_m = p.M >> 7;
+    const uint nwg_n = (p.N + 127u) >> 7;
+    const uint wg_flat = gl_WorkGroupID.x + gl_WorkGroupID.y * nwg_m;
+    const uint grp_m = p.grp_m;
+    const uint wgs_per_grp = grp_m * nwg_n;
+    const uint grp_id = wg_flat / wgs_per_grp;
+    const uint first_m = grp_id * grp_m;
+    const uint rem = nwg_m - first_m;
+    const uint cur_grp_m = min(rem, grp_m);
+    const uint in_grp = wg_flat - grp_id * wgs_per_grp;
+    const uint tile_m = first_m + (in_grp % cur_grp_m);
+    const uint tile_n = in_grp / cur_grp_m;
+
+    const uint m0 = tile_m << 7;
+    const uint n0 = tile_n << 7;
+
+    const uint wave = tid >> 6;
+    const uint lane = tid & 63u;
+    const uint tx = (wave & 1u) * 8u + (lane & 7u);
+    const uint ty = (wave >> 1) * 8u + (lane >> 3);
+
+    const uint ax0 = tx ^ 0u, ax1 = tx ^ 2u, ax2 = tx ^ 4u, ax3 = tx ^ 6u;
+    const uint bx0 = ty ^ 0u, bx1 = ty ^ 2u, bx2 = ty ^ 4u, bx3 = ty ^ 6u;
+
+    const uint r_pair = tid >> 2;
+    const uint k_blk  = tid & 3u;
+    const uint dst_col = r_pair ^ (k_blk << 3);
+    const uint col4 = dst_col >> 2;
+    const uint sub4 = dst_col & 3u;
+    const uint kbase = k_blk << 3;
+
+    const uint nb = p.K >> 5;
+    const uint a_row0 = m0 + (r_pair << 1);
+    const uint b_row0_raw = n0 + (r_pair << 1);
+    const uint b_row1_raw = b_row0_raw + 1u;
+    const uint b_mask0 = (b_row0_raw < p.N) ? 0xffffffffu : 0u;
+    const uint b_mask1 = (b_row1_raw < p.N) ? 0xffffffffu : 0u;
+    const uint b_row0 = min(b_row0_raw, p.N - 1u);
+    const uint b_row1 = min(b_row1_raw, p.N - 1u);
+
+    uint a_blk0 = a_row0 * nb;
+    uint a_blk1 = (a_row0 + 1u) * nb;
+    uint b_off0 = b_row0 * p.stride_b8 + k_blk;
+    uint b_off1 = b_row1 * p.stride_b8 + k_blk;
+
+    // 32 uint32_t packed accumulators across outer K-tile loop ONLY
+    uint u0_0 = 0u, u0_1 = 0u, u0_2 = 0u, u0_3 = 0u;
+    uint u1_0 = 0u, u1_1 = 0u, u1_2 = 0u, u1_3 = 0u;
+    uint u2_0 = 0u, u2_1 = 0u, u2_2 = 0u, u2_3 = 0u;
+    uint u3_0 = 0u, u3_1 = 0u, u3_2 = 0u, u3_3 = 0u;
+    uint u4_0 = 0u, u4_1 = 0u, u4_2 = 0u, u4_3 = 0u;
+    uint u5_0 = 0u, u5_1 = 0u, u5_2 = 0u, u5_3 = 0u;
+    uint u6_0 = 0u, u6_1 = 0u, u6_2 = 0u, u6_3 = 0u;
+    uint u7_0 = 0u, u7_1 = 0u, u7_2 = 0u, u7_3 = 0u;
+
+    // Only 2 buffer_load_dwordx4 for FP16 B (8 VGPRs, 2x less HBM2, 0 v_cvt_f16_f32!)
+    #define LOAD_TILE(t_idx, de, do_, qe, qo, be, bo) do { \
+        de  = data_a[a_blk0 + (t_idx)].d; \
+        do_ = data_a[a_blk1 + (t_idx)].d; \
+        qe  = data_a[a_blk0 + (t_idx)].qs[k_blk]; \
+        qo  = data_a[a_blk1 + (t_idx)].qs[k_blk]; \
+        uint boff = (t_idx) << 2; \
+        be  = data_b[b_off0 + boff]; \
+        bo  = data_b[b_off1 + boff]; \
+    } while (false)
+
+    // Pack two uvec4 of FP16 rows (be = 8 halfs of row 2r, bo = 8 halfs of row 2r+1) directly into LDS!
+    #define PACK_B_PAIR(bidx_p, idx_k, ew, ow) do { \
+        uint _e = (ew) & b_mask0; \
+        uint _o = (ow) & b_mask1; \
+        lds_b[(bidx_p)][kbase + (idx_k) + 0u][col4][sub4] = (_e & 0xffffu) | ((_o & 0xffffu) << 16); \
+        lds_b[(bidx_p)][kbase + (idx_k) + 1u][col4][sub4] = (_e >> 16)     | (_o & 0xffff0000u); \
+    } while (false)
+
+    #define WRITE_TILE(bidx, de, do_, qe, qo, be, bo) do { \
+        f16vec2 d2 = f16vec2(de, do_); \
+        int qe0 = int((qe).x), qe1 = int((qe).y), qe2 = int((qe).z), qe3 = int((qe).w); \
+        int qo0 = int((qo).x), qo1 = int((qo).y), qo2 = int((qo).z), qo3 = int((qo).w); \
+        lds_a[(bidx)][kbase + 0u][col4][sub4] = dequant_pair_u32(bitfieldExtract(qe0, 0, 8), bitfieldExtract(qo0, 0, 8), d2); \
+        lds_a[(bidx)][kbase + 1u][col4][sub4] = dequant_pair_u32(bitfieldExtract(qe0, 8, 8), bitfieldExtract(qo0, 8, 8), d2); \
+        lds_a[(bidx)][kbase + 2u][col4][sub4] = dequant_pair_u32(bitfieldExtract(qe1, 0, 8), bitfieldExtract(qo1, 0, 8), d2); \
+        lds_a[(bidx)][kbase + 3u][col4][sub4] = dequant_pair_u32(bitfieldExtract(qe1, 8, 8), bitfieldExtract(qo1, 8, 8), d2); \
+        lds_a[(bidx)][kbase + 4u][col4][sub4] = dequant_pair_u32(bitfieldExtract(qe2, 0, 8), bitfieldExtract(qo2, 0, 8), d2); \
+        lds_a[(bidx)][kbase + 5u][col4][sub4] = dequant_pair_u32(bitfieldExtract(qe2, 8, 8), bitfieldExtract(qo2, 8, 8), d2); \
+        lds_a[(bidx)][kbase + 6u][col4][sub4] = dequant_pair_u32(bitfieldExtract(qe3, 0, 8), bitfieldExtract(qo3, 0, 8), d2); \
+        lds_a[(bidx)][kbase + 7u][col4][sub4] = dequant_pair_u32(bitfieldExtract(qe3, 8, 8), bitfieldExtract(qo3, 8, 8), d2); \
+        PACK_B_PAIR((bidx), 0u, (be).x, (bo).x); \
+        PACK_B_PAIR((bidx), 2u, (be).y, (bo).y); \
+        PACK_B_PAIR((bidx), 4u, (be).z, (bo).z); \
+        PACK_B_PAIR((bidx), 6u, (be).w, (bo).w); \
+    } while (false)
+
+    // Prologue: load tile 0 into buf 0
+    {
+        float16_t de, do_; i16vec4 qe, qo; uvec4 be, bo;
+        LOAD_TILE(0u, de, do_, qe, qo, be, bo);
+        WRITE_TILE(0u, de, do_, qe, qo, be, bo);
+    }
+    barrier();
+
+    uint buf = 0u;
+    for (uint t = 0u; t < nb; ++t) {
+        const uint next_t = min(t + 1u, nb - 1u);
+        float16_t de, do_; i16vec4 qe, qo; uvec4 be, bo;
+        LOAD_TILE(next_t, de, do_, qe, qo, be, bo);
+
+        f16vec2 c0_0 = unpackFloat2x16(u0_0), c0_1 = unpackFloat2x16(u0_1), c0_2 = unpackFloat2x16(u0_2), c0_3 = unpackFloat2x16(u0_3);
+        f16vec2 c1_0 = unpackFloat2x16(u1_0), c1_1 = unpackFloat2x16(u1_1), c1_2 = unpackFloat2x16(u1_2), c1_3 = unpackFloat2x16(u1_3);
+        f16vec2 c2_0 = unpackFloat2x16(u2_0), c2_1 = unpackFloat2x16(u2_1), c2_2 = unpackFloat2x16(u2_2), c2_3 = unpackFloat2x16(u2_3);
+        f16vec2 c3_0 = unpackFloat2x16(u3_0), c3_1 = unpackFloat2x16(u3_1), c3_2 = unpackFloat2x16(u3_2), c3_3 = unpackFloat2x16(u3_3);
+        f16vec2 c4_0 = unpackFloat2x16(u4_0), c4_1 = unpackFloat2x16(u4_1), c4_2 = unpackFloat2x16(u4_2), c4_3 = unpackFloat2x16(u4_3);
+        f16vec2 c5_0 = unpackFloat2x16(u5_0), c5_1 = unpackFloat2x16(u5_1), c5_2 = unpackFloat2x16(u5_2), c5_3 = unpackFloat2x16(u5_3);
+        f16vec2 c6_0 = unpackFloat2x16(u6_0), c6_1 = unpackFloat2x16(u6_1), c6_2 = unpackFloat2x16(u6_2), c6_3 = unpackFloat2x16(u6_3);
+        f16vec2 c7_0 = unpackFloat2x16(u7_0), c7_1 = unpackFloat2x16(u7_1), c7_2 = unpackFloat2x16(u7_2), c7_3 = unpackFloat2x16(u7_3);
+
+        #define RUN_K8(koff, ax, bx) do { \
+            uvec4 au0 = lds_a[buf][(koff) + 0u][(ax)]; uvec4 bu0 = lds_b[buf][(koff) + 0u][(bx)]; \
+            uvec4 au1 = lds_a[buf][(koff) + 1u][(ax)]; uvec4 bu1 = lds_b[buf][(koff) + 1u][(bx)]; \
+            STEP_FMA(au0, bu0); \
+            au0 = lds_a[buf][(koff) + 2u][(ax)]; bu0 = lds_b[buf][(koff) + 2u][(bx)]; \
+            STEP_FMA(au1, bu1); \
+            au1 = lds_a[buf][(koff) + 3u][(ax)]; bu1 = lds_b[buf][(koff) + 3u][(bx)]; \
+            STEP_FMA(au0, bu0); \
+            au0 = lds_a[buf][(koff) + 4u][(ax)]; bu0 = lds_b[buf][(koff) + 4u][(bx)]; \
+            STEP_FMA(au1, bu1); \
+            au1 = lds_a[buf][(koff) + 5u][(ax)]; bu1 = lds_b[buf][(koff) + 5u][(bx)]; \
+            STEP_FMA(au0, bu0); \
+            au0 = lds_a[buf][(koff) + 6u][(ax)]; bu0 = lds_b[buf][(koff) + 6u][(bx)]; \
+            STEP_FMA(au1, bu1); \
+            au1 = lds_a[buf][(koff) + 7u][(ax)]; bu1 = lds_b[buf][(koff) + 7u][(bx)]; \
+            STEP_FMA(au0, bu0); \
+            STEP_FMA(au1, bu1); \
+        } while (false)
+
+        RUN_K8( 0u, ax0, bx0);
+        RUN_K8( 8u, ax1, bx1);
+        RUN_K8(16u, ax2, bx2);
+        RUN_K8(24u, ax3, bx3);
+        #undef RUN_K8
+
+        u0_0 = packFloat2x16(c0_0); u0_1 = packFloat2x16(c0_1); u0_2 = packFloat2x16(c0_2); u0_3 = packFloat2x16(c0_3);
+        u1_0 = packFloat2x16(c1_0); u1_1 = packFloat2x16(c1_1); u1_2 = packFloat2x16(c1_2); u1_3 = packFloat2x16(c1_3);
+        u2_0 = packFloat2x16(c2_0); u2_1 = packFloat2x16(c2_1); u2_2 = packFloat2x16(c2_2); u2_3 = packFloat2x16(c2_3);
+        u3_0 = packFloat2x16(c3_0); u3_1 = packFloat2x16(c3_1); u3_2 = packFloat2x16(c3_2); u3_3 = packFloat2x16(c3_3);
+        u4_0 = packFloat2x16(c4_0); u4_1 = packFloat2x16(c4_1); u4_2 = packFloat2x16(c4_2); u4_3 = packFloat2x16(c4_3);
+        u5_0 = packFloat2x16(c5_0); u5_1 = packFloat2x16(c5_1); u5_2 = packFloat2x16(c5_2); u5_3 = packFloat2x16(c5_3);
+        u6_0 = packFloat2x16(c6_0); u6_1 = packFloat2x16(c6_1); u6_2 = packFloat2x16(c6_2); u6_3 = packFloat2x16(c6_3);
+        u7_0 = packFloat2x16(c7_0); u7_1 = packFloat2x16(c7_1); u7_2 = packFloat2x16(c7_2); u7_3 = packFloat2x16(c7_3);
+
+        uint nbuf = buf ^ 1u;
+        WRITE_TILE(nbuf, de, do_, qe, qo, be, bo);
+        barrier();
+        buf = nbuf;
+    }
+
+    // Store 8x8 FP32 outputs with fused output clamp!
+    const uint out_m2 = (m0 >> 1) + (tx << 2);
+    const uint out_n  = n0 + (ty << 3);
+    #define STORE_COL(ci, u0, u1, u2, u3) do { \
+        uint rn = out_n + (ci); \
+        if (rn < p.N) { \
+            uint base = rn * p.stride_d2 + out_m2; \
+            data_d[base + 0u] = clamp(vec2(unpackFloat2x16(u0)), p.out_min, p.out_max); \
+            data_d[base + 1u] = clamp(vec2(unpackFloat2x16(u1)), p.out_min, p.out_max); \
+            data_d[base + 2u] = clamp(vec2(unpackFloat2x16(u2)), p.out_min, p.out_max); \
+            data_d[base + 3u] = clamp(vec2(unpackFloat2x16(u3)), p.out_min, p.out_max); \
+        } \
+    } while (false)
+    STORE_COL(0u, u0_0, u0_1, u0_2, u0_3);
+    STORE_COL(1u, u1_0, u1_1, u1_2, u1_3);
+    STORE_COL(2u, u2_0, u2_1, u2_2, u2_3);
+    STORE_COL(3u, u3_0, u3_1, u3_2, u3_3);
+    STORE_COL(4u, u4_0, u4_1, u4_2, u4_3);
+    STORE_COL(5u, u5_0, u5_1, u5_2, u5_3);
+    STORE_COL(6u, u6_0, u6_1, u6_2, u6_3);
+    STORE_COL(7u, u7_0, u7_1, u7_2, u7_3);
+    #undef STORE_COL
+}
+

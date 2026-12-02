@@ -1,0 +1,169 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint32_t N;
+    uint32_t KV;
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t ne3;
+    uint32_t neq2;
+    uint32_t neq3;
+    uint32_t nek2;
+    uint32_t nek3;
+    uint32_t nev2;
+    uint32_t nev3;
+    uint32_t nem1;
+    uint32_t nem2;
+    uint32_t nem3;
+    uint32_t q_stride;
+    uint32_t nb02;
+    uint32_t nb03;
+    uint32_t k_stride;
+    uint32_t nb12;
+    uint32_t nb13;
+    uint32_t v_stride;
+    uint32_t nb22;
+    uint32_t nb23;
+    float scale;
+    float max_bias;
+    float logit_softcap;
+    uint32_t mask_n_head_log2;
+    float m0;
+    float m1;
+    uint32_t gqa_ratio;
+    uint32_t split_kv;
+    uint32_t k_num;
+} p;
+
+layout(binding = 0) readonly buffer Q { vec4 data_qv4[]; };
+layout(binding = 1) readonly buffer K { f16vec4 data_kv4[]; };
+layout(binding = 2) readonly buffer V { f16vec4 data_vv4[]; };
+layout(binding = 3) writeonly buffer O { vec4 data_ov4[]; };
+
+shared f16vec2 k_sh[16][32];
+shared f16vec2 v_sh[16][32];
+
+void main() {
+    const uint32_t tid = gl_LocalInvocationID.x;
+    const uint32_t q_row = gl_WorkGroupID.x * 128u + tid;
+    const uint32_t iq2 = gl_WorkGroupID.y;
+    const uint32_t iq3 = gl_WorkGroupID.z;
+
+    const uint32_t ik2 = iq2 / (p.neq2 / p.nek2);
+    const uint32_t ik3 = iq3 / (p.neq3 / p.nek3);
+    const uint32_t iv2 = iq2 / (p.neq2 / p.nev2);
+    const uint32_t iv3 = iq3 / (p.neq3 / p.nev3);
+
+    const uint32_t q_base = (iq2 * p.nb02 + iq3 * p.nb03) / 16u;
+    const uint32_t k_base = (ik2 * p.nb12 + ik3 * p.nb13) / 8u;
+    const uint32_t v_base = (iv2 * p.nb22 + iv3 * p.nb23) / 8u;
+    const uint32_t q_stride4 = p.q_stride / 4u;
+    const uint32_t k_stride4 = p.k_stride / 4u;
+    const uint32_t v_stride4 = p.v_stride / 4u;
+
+    f16vec2 q[32];
+    if (q_row < p.N) {
+        const uint32_t row_off = q_base + q_row * q_stride4;
+        [[unroll]] for (uint32_t d4 = 0u; d4 < 16u; ++d4) {
+            vec4 qv = data_qv4[row_off + d4] * p.scale;
+            q[2u * d4     ] = f16vec2(qv.xy);
+            q[2u * d4 + 1u] = f16vec2(qv.zw);
+        }
+    } else {
+        [[unroll]] for (uint32_t d = 0u; d < 32u; ++d) {
+            q[d] = f16vec2(0.0);
+        }
+    }
+
+    f16vec2 o[32];
+    [[unroll]] for (uint32_t d = 0u; d < 32u; ++d) {
+        o[d] = f16vec2(0.0);
+    }
+
+    float m_i = uintBitsToFloat(0xFEFFFFFFu);
+    float l_i = 0.0;
+
+    const uint32_t ld_r0 = tid >> 4;
+    const uint32_t ld_d0 = tid & 15u;
+    const uint32_t ld_r1 = (tid >> 4) + 8u;
+
+    const uint32_t num_blocks = (p.KV + 15u) / 16u;
+    for (uint32_t j = 0u; j < num_blocks; ++j) {
+        const uint32_t kv_base = j * 16u;
+        const uint32_t kv0 = kv_base + ld_r0;
+        const uint32_t kv1 = kv_base + ld_r1;
+
+        f16vec4 k0 = (kv0 < p.KV) ? data_kv4[k_base + kv0 * k_stride4 + ld_d0] : f16vec4(0.0);
+        f16vec4 k1 = (kv1 < p.KV) ? data_kv4[k_base + kv1 * k_stride4 + ld_d0] : f16vec4(0.0);
+        f16vec4 v0 = (kv0 < p.KV) ? data_vv4[v_base + kv0 * v_stride4 + ld_d0] : f16vec4(0.0);
+        f16vec4 v1 = (kv1 < p.KV) ? data_vv4[v_base + kv1 * v_stride4 + ld_d0] : f16vec4(0.0);
+
+        k_sh[ld_r0][2u * ld_d0     ] = k0.xy;
+        k_sh[ld_r0][2u * ld_d0 + 1u] = k0.zw;
+        k_sh[ld_r1][2u * ld_d0     ] = k1.xy;
+        k_sh[ld_r1][2u * ld_d0 + 1u] = k1.zw;
+        v_sh[ld_r0][2u * ld_d0     ] = v0.xy;
+        v_sh[ld_r0][2u * ld_d0 + 1u] = v0.zw;
+        v_sh[ld_r1][2u * ld_d0     ] = v1.xy;
+        v_sh[ld_r1][2u * ld_d0 + 1u] = v1.zw;
+
+        barrier();
+
+        const bool full_block = (kv_base + 16u <= p.KV);
+        float s[16];
+        float m_block = uintBitsToFloat(0xFEFFFFFFu);
+
+        [[unroll]] for (uint32_t c = 0u; c < 16u; ++c) {
+            f16vec2 a0 = f16vec2(0.0);
+            f16vec2 a1 = f16vec2(0.0);
+            [[unroll]] for (uint32_t d = 0u; d < 32u; d += 2u) {
+                a0 = fma(q[d     ], k_sh[c][d     ], a0);
+                a1 = fma(q[d + 1u], k_sh[c][d + 1u], a1);
+            }
+            a0 += a1;
+            float sc = (full_block || kv_base + c < p.KV) ? (float(a0.x) + float(a0.y)) : uintBitsToFloat(0xFEFFFFFFu);
+            s[c] = sc;
+            m_block = max(m_block, sc);
+        }
+
+        const float m_new = max(m_i, m_block);
+        const float eM = exp(m_i - m_new);
+        float l_new = l_i * eM;
+
+        const f16vec2 eM_pk = f16vec2(float16_t(eM));
+        [[unroll]] for (uint32_t d = 0u; d < 32u; ++d) {
+            o[d] *= eM_pk;
+        }
+
+        [[unroll]] for (uint32_t c = 0u; c < 16u; ++c) {
+            const float pf = (full_block || kv_base + c < p.KV) ? exp(s[c] - m_new) : 0.0;
+            l_new += pf;
+            const f16vec2 p_pk = f16vec2(float16_t(pf));
+            [[unroll]] for (uint32_t d = 0u; d < 32u; ++d) {
+                o[d] = fma(v_sh[c][d], p_pk, o[d]);
+            }
+        }
+
+        m_i = m_new;
+        l_i = l_new;
+
+        barrier();
+    }
+
+    if (q_row < p.N) {
+        const float inv_l = (l_i == 0.0) ? 0.0 : (1.0 / l_i);
+        const uint32_t o_base = (iq3 * p.ne2 * p.ne1 + q_row * p.ne1 + iq2) * 16u;
+        [[unroll]] for (uint32_t d4 = 0u; d4 < 16u; ++d4) {
+            vec2 lo = vec2(o[2u * d4     ]) * inv_l;
+            vec2 hi = vec2(o[2u * d4 + 1u]) * inv_l;
+            data_ov4[o_base + d4] = vec4(lo, hi);
+        }
+    }
+}

@@ -1,0 +1,52 @@
+diff --git a/src/amd/compiler/aco_optimizer.cpp b/src/amd/compiler/aco_optimizer.cpp
+index 0b79899..099827f 100644
+--- a/src/amd/compiler/aco_optimizer.cpp
++++ b/src/amd/compiler/aco_optimizer.cpp
+@@ -3853,16 +3853,23 @@ can_use_mad_mix(opt_ctx& ctx, aco_ptr<Instruction>& instr)
+    if (ctx.program->gfx_level < GFX9)
+       return false;
+ 
+-   /* v_mad_mix* on GFX9 always flushes denormals for 16-bit inputs/outputs */
+-   if (ctx.program->gfx_level == GFX9 && ctx.fp_mode.denorm16_64)
+-      return false;
++   /* v_mad_mix* on GFX9 always flushes denormals for 16-bit inputs/outputs.
++    * Opt-in override (ACO_MADMIX_FORCE) trades strict fp16-denorm preservation for
++    * folding f16->f32 converts into v_mad_mix_f32 (accuracy-neutral for non-denormal
++    * inputs; used for the flash-attn QK GEMM perf study). Off by default. */
++   if (ctx.program->gfx_level == GFX9 && ctx.fp_mode.denorm16_64) {
++      static const bool aco_madmix_force = getenv("ACO_MADMIX_FORCE") != NULL;
++      if (!aco_madmix_force)
++         return false;
++   }
+ 
+    switch (instr->opcode) {
+    case aco_opcode::v_add_f32:
+    case aco_opcode::v_sub_f32:
+    case aco_opcode::v_subrev_f32:
+    case aco_opcode::v_mul_f32:
+-   case aco_opcode::v_fma_f32: break;
++   case aco_opcode::v_fma_f32:
++   case aco_opcode::v_mad_f32: break;
+    case aco_opcode::v_fma_mix_f32:
+    case aco_opcode::v_fma_mixlo_f16: return true;
+    default: return false;
+@@ -3878,7 +3885,8 @@ can_use_mad_mix(opt_ctx& ctx, aco_ptr<Instruction>& instr)
+ void
+ to_mad_mix(opt_ctx& ctx, aco_ptr<Instruction>& instr)
+ {
+-   bool is_add = instr->opcode != aco_opcode::v_mul_f32 && instr->opcode != aco_opcode::v_fma_f32;
++   bool is_add = instr->opcode != aco_opcode::v_mul_f32 && instr->opcode != aco_opcode::v_fma_f32 &&
++                 instr->opcode != aco_opcode::v_mad_f32;
+ 
+    aco_ptr<VALU_instruction> vop3p{
+       create_instruction<VALU_instruction>(aco_opcode::v_fma_mix_f32, Format::VOP3P, 3, 1)};
+@@ -3975,7 +3983,8 @@ combine_mad_mix(opt_ctx& ctx, aco_ptr<Instruction>& instr)
+ 
+       if (!instr->isVOP3P()) {
+          bool is_add =
+-            instr->opcode != aco_opcode::v_mul_f32 && instr->opcode != aco_opcode::v_fma_f32;
++            instr->opcode != aco_opcode::v_mul_f32 && instr->opcode != aco_opcode::v_fma_f32 &&
++            instr->opcode != aco_opcode::v_mad_f32;
+          to_mad_mix(ctx, instr);
+          i += is_add;
+       }
