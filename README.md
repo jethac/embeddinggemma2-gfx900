@@ -15,9 +15,18 @@ Custom **`ggml-vulkan` GLSL compute shaders**, **Mesa RADV ACO patch**, and **ba
 ## Target Hardware
 
 <p align="center">
-  <img src="assets/radeon-pro-v320.jpg" alt="AMD Radeon Pro V320 (Google Stadia Vega 10 gfx900 GPU)" width="640" />
-  <br />
-  <em>AMD Radeon Pro V320 — 56-CU Vega 56-class Vega 10 (<code>gfx900</code>), 8 GiB HBM2, firmware-capped at 170 W.</em>
+  <table>
+    <tr>
+      <td align="center" width="58%">
+        <img src="assets/radeon-pro-v320.jpg" alt="AMD Radeon Pro V320 (Google Stadia Vega 10 gfx900 GPU)" width="460" /><br />
+        <em>AMD Radeon Pro V320 — 56-CU Vega 56-class Vega 10 (<code>gfx900</code>), 8 GiB HBM2, firmware-capped at 170 W.</em>
+      </td>
+      <td align="center" width="42%">
+        <img src="assets/radeon-pro-v320-comic.png" alt="Waking up a retired Radeon Pro V320 to run AI workloads" width="300" /><br />
+        <em>Waking up a retired Stadia GPU for AI duty (original comic: <a href="https://x.com/alexkrokus">x.com/alexkrokus</a>).</em>
+      </td>
+    </tr>
+  </table>
 </p>
 
 The test GPU is an **AMD Radeon Pro V320** (Google Stadia GPU) — a datacenter **Vega 56-class** Vega 10 (`gfx900`) board that enumerates on Linux as **AMD Radeon Pro WX 8200** (`1002:6868`, subsystem `1002:0a0c`, VBIOS `113-D0511100-109`):
@@ -94,7 +103,8 @@ Measured on Intel Xeon W-2135 (6C/12T) + AMD Radeon Pro WX 8200 / Stadia V320 (`
 ├── README.md                                  # Overview, results, build instructions
 ├── ENGINEERING_LOG.md                         # Full chronological R0-R15 + H1-H6 engineering log
 ├── assets/
-│   └── radeon-pro-v320.jpg                    # Target hardware photo (AMD Radeon Pro V320)
+│   ├── radeon-pro-v320.jpg                    # Target hardware photo (AMD Radeon Pro V320)
+│   └── radeon-pro-v320-comic.png              # V320 retirement comic (original: x.com/alexkrokus)
 ├── patches/
 │   ├── ggml-vulkan-gfx900-packed-fp16.patch   # Unified diff against llama.cpp de7fa0a3c
 │   └── mesa-radv-aco-madmix-force.patch       # Opt-in ACO_MADMIX_FORCE=1 patch against Mesa 49a47f1
